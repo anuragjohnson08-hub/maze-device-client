@@ -8,8 +8,8 @@ Requires Python 3.11 or newer. There are no third-party runtime dependencies.
 
 - Privacy-safe hardware fingerprint hashed locally from OS and machine identifiers; raw identifiers never leave the device.
 - Local ML-DSA-65 and ML-KEM-768 keypairs stored in an authenticated, encrypted vault (PBKDF2-HMAC-SHA256 + HMAC-SHA256 encrypt-then-MAC).
-- Fail-closed vault and crypto handling: no passphrase, no `crypto_core`, tampered files, symlinks, and overly open permissions are rejected.
-- HTTPS-only protocol client (plaintext HTTP is accepted only on loopback for local testing), with redirects blocked, response size limits, and strict response validation.
+- Fail-closed vault and crypto handling: no passphrase, no `crypto_core`, tampered files, symlinks, overly open permissions, and group/world-writable vault directories are rejected. New vault directories are created `0700`, but pre-existing directories keep their permissions.
+- HTTPS-only protocol client (plaintext HTTP is accepted only on loopback for local testing), with redirects blocked, response size limits, strict duplicate-key-free JSON parsing, and strict URL/response validation.
 - Owner-only signed `POST /device/approve` and `POST /device/mint-key` requests, plus `POST /device/register`.
 - CLI for registration and owner operations, with JSON output.
 

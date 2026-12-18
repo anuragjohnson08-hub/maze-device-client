@@ -63,9 +63,11 @@ MIN_TTL_SECONDS = 60
 MAX_TTL_SECONDS = 30 * 24 * 60 * 60
 MAX_RESPONSE_BYTES = 1024 * 1024
 MAX_VAULT_BYTES = 1024 * 1024
+MAX_KEY_BYTES = 64 * 1024
 HTTP_TIMEOUT_SECONDS = 15.0
 DEFAULT_KDF_ITERATIONS = 600_000
 MIN_KDF_ITERATIONS = 100_000
+MAX_KDF_ITERATIONS = 10_000_000
 
 _SCOPE_RE = re.compile(r"^[A-Za-z0-9_.:/-]{1,64}$")
 _NONCE_RE = re.compile(r"^[A-Za-z0-9_\-+/=.~]{16,512}$")
@@ -351,6 +353,23 @@ def _reject_json_constant(value: str) -> None:
     raise ValueError(f"non-standard JSON constant rejected: {value}")
 
 
+def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(f"duplicate JSON key rejected: {key!r}")
+        obj[key] = value
+    return obj
+
+
+def _load_json_strict(data: bytes) -> Any:
+    return json.loads(
+        data.decode("utf-8"),
+        parse_constant=_reject_json_constant,
+        object_pairs_hook=_reject_duplicate_keys,
+    )
+
+
 def canonical_json(value: Any) -> bytes:
     return json.dumps(
         value,
@@ -372,6 +391,15 @@ def _b64d(value: Any, label: str) -> bytes:
         return base64.b64decode(value.encode("ascii"), validate=True)
     except (ValueError, UnicodeEncodeError) as exc:
         raise VaultError(f"invalid base64 for {label}") from exc
+
+
+def _decode_key(value: Any, label: str) -> bytes:
+    decoded = _b64d(value, label)
+    if not decoded:
+        raise VaultError(f"vault {label} must not be empty")
+    if len(decoded) > MAX_KEY_BYTES:
+        raise VaultError(f"vault {label} is too large")
+    return decoded
 
 
 def _derive_keys(passphrase: str, salt: bytes, iterations: int) -> tuple[bytes, bytes]:
@@ -487,10 +515,10 @@ class ClientIdentity:
             fingerprint=fingerprint,
             role=role,
             scopes=scopes,
-            dsa_public_key=_b64d(payload.get("dsa_public_key"), "dsa_public_key"),
-            dsa_private_key=_b64d(payload.get("dsa_private_key"), "dsa_private_key"),
-            kem_public_key=_b64d(payload.get("kem_public_key"), "kem_public_key"),
-            kem_private_key=_b64d(payload.get("kem_private_key"), "kem_private_key"),
+            dsa_public_key=_decode_key(payload.get("dsa_public_key"), "dsa_public_key"),
+            dsa_private_key=_decode_key(payload.get("dsa_private_key"), "dsa_private_key"),
+            kem_public_key=_decode_key(payload.get("kem_public_key"), "kem_public_key"),
+            kem_private_key=_decode_key(payload.get("kem_private_key"), "kem_private_key"),
             created_at=created_at,
         )
 
@@ -505,9 +533,14 @@ class Vault:
         passphrase: str | None = None,
         kdf_iterations: int = DEFAULT_KDF_ITERATIONS,
     ):
-        if kdf_iterations < MIN_KDF_ITERATIONS:
+        if (
+            not isinstance(kdf_iterations, int)
+            or isinstance(kdf_iterations, bool)
+            or kdf_iterations < MIN_KDF_ITERATIONS
+            or kdf_iterations > MAX_KDF_ITERATIONS
+        ):
             raise VaultError(
-                f"kdf_iterations must be at least {MIN_KDF_ITERATIONS}"
+                f"kdf_iterations must be between {MIN_KDF_ITERATIONS} and {MAX_KDF_ITERATIONS}"
             )
         env_path = os.environ.get(VAULT_ENV)
         self.path = Path(path if path is not None else (env_path or DEFAULT_VAULT_PATH)).expanduser()
@@ -523,6 +556,10 @@ class Vault:
             raise VaultError(
                 f"{PASSPHRASE_ENV} is not set; refusing to unlock local keys"
             )
+        try:
+            value.encode("utf-8")
+        except UnicodeEncodeError as exc:
+            raise VaultError("passphrase contains invalid characters") from exc
         return value
 
     def exists(self) -> bool:
@@ -585,7 +622,7 @@ class Vault:
         if len(raw) > MAX_VAULT_BYTES:
             raise VaultError("vault file has an invalid size")
         try:
-            envelope = json.loads(raw.decode("utf-8"), parse_constant=_reject_json_constant)
+            envelope = _load_json_strict(raw)
         except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError) as exc:
             raise VaultError("vault is not valid JSON") from exc
         identity = self._decrypt_envelope(envelope)
@@ -614,7 +651,7 @@ class Vault:
             not isinstance(iterations, int)
             or isinstance(iterations, bool)
             or iterations < MIN_KDF_ITERATIONS
-            or iterations > 10_000_000
+            or iterations > MAX_KDF_ITERATIONS
         ):
             raise VaultError("vault KDF iteration count is invalid")
         if kdf.get("salt_bytes") != len(salt) or len(salt) < 16:
@@ -637,9 +674,7 @@ class Vault:
             raise VaultError("vault authentication failed (wrong passphrase or tampering)")
         plaintext = _keystream_xor(enc_key, nonce, ciphertext)
         try:
-            payload = json.loads(
-                plaintext.decode("utf-8"), parse_constant=_reject_json_constant
-            )
+            payload = _load_json_strict(plaintext)
         except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError) as exc:
             raise VaultError("vault plaintext is malformed") from exc
         if not isinstance(payload, dict) or payload.get("version") != VERSION:
@@ -684,18 +719,41 @@ class Vault:
         try:
             if parent.is_symlink():
                 raise VaultError("vault directory must not be a symlink")
-            parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            if parent.is_symlink():
-                raise VaultError("vault directory must not be a symlink")
-            if os.name == "posix":
-                try:
+            try:
+                parent_info = parent.lstat()
+            except FileNotFoundError:
+                parent_info = None
+            if parent_info is None:
+                parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                if parent.is_symlink():
+                    raise VaultError("vault directory must not be a symlink")
+                if os.name == "posix":
                     os.chmod(parent, 0o700)
-                except OSError:
-                    pass
+            else:
+                if stat.S_ISLNK(parent_info.st_mode):
+                    raise VaultError("vault directory must not be a symlink")
+                if not stat.S_ISDIR(parent_info.st_mode):
+                    raise VaultError("vault directory must be a directory")
+                if os.name == "posix" and stat.S_IMODE(parent_info.st_mode) & 0o022:
+                    raise VaultError(
+                        "vault directory must not be writable by group or others"
+                    )
         except VaultError:
             raise
         except OSError as exc:
             raise VaultError("could not prepare vault directory") from exc
+
+        try:
+            existing = self.path.lstat()
+        except FileNotFoundError:
+            existing = None
+        except OSError as exc:
+            raise VaultError("could not inspect vault path") from exc
+        if existing is not None:
+            if stat.S_ISLNK(existing.st_mode):
+                raise VaultError("vault path must not be a symlink")
+            if not stat.S_ISREG(existing.st_mode):
+                raise VaultError("vault path must be a regular file")
 
         fd = -1
         tmp_path: str | None = None
@@ -792,6 +850,12 @@ def _validate_fingerprint(fingerprint: str) -> str:
 def _validate_base_url(base_url: str) -> str:
     if not isinstance(base_url, str) or not base_url.strip():
         raise ValueError("base_url is required")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in base_url):
+        raise ValueError("base_url must not contain control characters")
+    if any(ch.isspace() for ch in base_url):
+        raise ValueError("base_url must not contain whitespace")
+    if "\\" in base_url:
+        raise ValueError("base_url must not contain backslashes")
     parsed = urllib.parse.urlsplit(base_url)
     if parsed.scheme not in {"https", "http"}:
         raise ValueError("base_url must use https (http is allowed only for loopback)")
@@ -801,6 +865,15 @@ def _validate_base_url(base_url: str) -> str:
         raise ValueError("credentials must not be embedded in base_url")
     if parsed.query or parsed.fragment:
         raise ValueError("base_url must not include a query string or fragment")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError("base_url has an invalid port") from exc
+    if port is not None and not 1 <= port <= 65535:
+        raise ValueError("base_url has an invalid port")
+    path = urllib.parse.unquote(parsed.path)
+    if any(segment == ".." for segment in path.split("/")):
+        raise ValueError("base_url must not contain path traversal segments")
     if parsed.scheme == "http":
         try:
             loopback = ipaddress.ip_address(parsed.hostname).is_loopback
@@ -905,9 +978,7 @@ class DeviceClient:
         if not raw:
             raise ProtocolError("server returned an empty response")
         try:
-            parsed = json.loads(
-                raw.decode("utf-8"), parse_constant=_reject_json_constant
-            )
+            parsed = _load_json_strict(raw)
         except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError) as exc:
             raise ProtocolError("server response is not valid JSON") from exc
         if not isinstance(parsed, dict):
@@ -919,26 +990,30 @@ class DeviceClient:
         message = ""
         code: str | None = None
         try:
-            raw = exc.read(65536)
-            payload = json.loads(
-                raw.decode("utf-8"), parse_constant=_reject_json_constant
-            )
-            if isinstance(payload, dict):
-                detail = payload.get("error", payload.get("detail", payload.get("message")))
-                if isinstance(detail, str):
-                    message = _sanitize_server_text(detail, 512)
-                elif isinstance(detail, dict):
-                    msg = detail.get("message")
-                    if isinstance(msg, str):
-                        message = _sanitize_server_text(msg, 512)
-                    c = detail.get("code")
+            try:
+                raw = exc.read(65536)
+                payload = _load_json_strict(raw)
+                if isinstance(payload, dict):
+                    detail = payload.get("error", payload.get("detail", payload.get("message")))
+                    if isinstance(detail, str):
+                        message = _sanitize_server_text(detail, 512)
+                    elif isinstance(detail, dict):
+                        msg = detail.get("message")
+                        if isinstance(msg, str):
+                            message = _sanitize_server_text(msg, 512)
+                        c = detail.get("code")
+                        if isinstance(c, str):
+                            code = _sanitize_server_text(c, 64)
+                    c = payload.get("code")
                     if isinstance(c, str):
                         code = _sanitize_server_text(c, 64)
-                c = payload.get("code")
-                if isinstance(c, str):
-                    code = _sanitize_server_text(c, 64)
-        except Exception:
-            message = ""
+            except Exception:
+                message = ""
+        finally:
+            try:
+                exc.close()
+            except Exception:
+                pass
         raise ApiError(exc.code, message, code) from exc
 
     def register(self) -> dict[str, Any]:

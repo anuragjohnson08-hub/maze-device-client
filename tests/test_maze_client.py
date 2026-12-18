@@ -563,5 +563,110 @@ class CliTests(unittest.TestCase):
             self.assertFalse(vault_path.exists())
 
 
+class HardeningTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.passphrase = "correct horse battery staple"
+        self.identity = make_identity(role="owner", scopes=("device:connect",))
+
+    def test_existing_parent_permissions_are_preserved(self) -> None:
+        parent = Path(self.tmp.name) / "shared"
+        parent.mkdir(mode=0o750)
+        if os.name == "posix":
+            os.chmod(parent, 0o750)
+        path = parent / "vault.json"
+        vault = mc.Vault(path, passphrase=self.passphrase, kdf_iterations=100_000)
+        vault.create(self.identity)
+        self.assertTrue(path.exists())
+        if os.name == "posix":
+            self.assertEqual(stat.S_IMODE(parent.stat().st_mode), 0o750)
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+
+    def test_world_writable_parent_is_rejected(self) -> None:
+        parent = Path(self.tmp.name) / "open"
+        parent.mkdir()
+        path = parent / "vault.json"
+        vault = mc.Vault(path, passphrase=self.passphrase, kdf_iterations=100_000)
+        if os.name != "posix":
+            vault.create(self.identity)
+            self.assertTrue(path.exists())
+            return
+        os.chmod(parent, 0o777)
+        with self.assertRaises(mc.VaultError):
+            vault.create(self.identity)
+        self.assertFalse(path.exists())
+
+    def test_symlink_vault_target_is_rejected(self) -> None:
+        parent = Path(self.tmp.name) / "nested"
+        parent.mkdir(mode=0o700)
+        target = Path(self.tmp.name) / "target.json"
+        target.write_text("{}")
+        if os.name == "posix":
+            os.chmod(target, 0o600)
+        link = parent / "vault.json"
+        try:
+            link.symlink_to(target)
+        except (OSError, NotImplementedError):
+            self.assertTrue(target.exists())
+            return
+        vault = mc.Vault(link, passphrase=self.passphrase, kdf_iterations=100_000)
+        with self.assertRaises(mc.VaultError):
+            vault.create(self.identity, overwrite=True)
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(target.read_text(), "{}")
+
+    def test_empty_key_material_is_rejected(self) -> None:
+        payload = self.identity.to_payload()
+        for field in (
+            "dsa_public_key",
+            "dsa_private_key",
+            "kem_public_key",
+            "kem_private_key",
+        ):
+            bad = dict(payload)
+            bad[field] = ""
+            with self.assertRaises(mc.VaultError):
+                mc.ClientIdentity.from_payload(bad)
+
+    def test_surrogate_passphrase_fails_closed(self) -> None:
+        path = Path(self.tmp.name) / "nested" / "vault.json"
+        vault = mc.Vault(
+            path, passphrase="bad\ud800pass", kdf_iterations=100_000
+        )
+        with self.assertRaises(mc.VaultError):
+            vault.create(self.identity)
+        self.assertFalse(path.exists())
+
+    def test_strict_json_rejects_duplicate_keys(self) -> None:
+        with self.assertRaises(ValueError):
+            mc._load_json_strict(b'{"status":"pending","status":"approved"}')
+        self.assertEqual(mc._load_json_strict(b'{"a":1}'), {"a": 1})
+
+    def test_http_error_body_is_rejected_and_closed(self) -> None:
+        fp = io.BytesIO(b'{"error":"first","error":"second"}')
+        exc = urllib.error.HTTPError(
+            "https://maze.example", 400, "Bad Request", {}, fp
+        )
+        with self.assertRaises(mc.ApiError) as ctx:
+            mc.DeviceClient._raise_api_error(exc)
+        self.assertEqual(ctx.exception.message, "")
+        self.assertTrue(fp.closed)
+
+    def test_base_url_rejects_controls_traversal_and_bad_ports(self) -> None:
+        for bad in (
+            "https://maze.example/\r\nX-Test: 1",
+            "https://maze.example/with space",
+            "https://maze.example\\@evil.example",
+            "https://maze.example/a/../b",
+            "https://maze.example/%2e%2e/b",
+            "https://maze.example:0",
+            "https://maze.example:99999",
+            "https://maze.example:notaport",
+        ):
+            with self.assertRaises(ValueError):
+                mc._validate_base_url(bad)
+
+
 if __name__ == "__main__":
     unittest.main()
