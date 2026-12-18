@@ -471,7 +471,7 @@ class ClientIdentity:
             raise VaultError("vault contains an invalid fingerprint")
         if device_id != derive_device_id(fingerprint):
             raise VaultError("vault device_id does not match fingerprint")
-        if role not in {"owner", "delegated"}:
+        if not isinstance(role, str) or role not in {"owner", "delegated"}:
             raise VaultError("vault contains an invalid role")
         if not isinstance(created_at, str) or not created_at:
             raise VaultError("vault contains an invalid creation timestamp")
@@ -586,7 +586,7 @@ class Vault:
             raise VaultError("vault file has an invalid size")
         try:
             envelope = json.loads(raw.decode("utf-8"), parse_constant=_reject_json_constant)
-        except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+        except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError) as exc:
             raise VaultError("vault is not valid JSON") from exc
         identity = self._decrypt_envelope(envelope)
         return identity
@@ -640,7 +640,7 @@ class Vault:
             payload = json.loads(
                 plaintext.decode("utf-8"), parse_constant=_reject_json_constant
             )
-        except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+        except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError) as exc:
             raise VaultError("vault plaintext is malformed") from exc
         if not isinstance(payload, dict) or payload.get("version") != VERSION:
             raise VaultError("vault payload version is invalid")
@@ -768,6 +768,15 @@ def _validate_ttl(ttl_seconds: int) -> int:
     return ttl_seconds
 
 
+# Server-supplied text is echoed into error messages: strip control
+# characters (including terminal escape sequences) before echoing anything.
+_SERVER_TEXT_CONTROLS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+
+
+def _sanitize_server_text(value: str, limit: int) -> str:
+    return _SERVER_TEXT_CONTROLS_RE.sub("", value)[:limit]
+
+
 def _validate_nonce(nonce: str) -> str:
     if not isinstance(nonce, str) or not _NONCE_RE.fullmatch(nonce):
         raise ValueError("challenge nonce must be 16-512 URL-safe/hex characters")
@@ -848,8 +857,10 @@ class DeviceClient:
             )
         except CryptoUnavailable:
             raise
-        if not signature:
-            raise CryptoUnavailable("crypto backend returned an empty signature")
+        except Exception as exc:  # backend failures must fail closed
+            raise CryptoUnavailable("ML-DSA-65 signing failed") from exc
+        if not isinstance(signature, (bytes, bytearray)) or not signature:
+            raise CryptoUnavailable("crypto backend returned an invalid signature")
         return _b64e(signature)
 
     def _request(
@@ -897,7 +908,7 @@ class DeviceClient:
             parsed = json.loads(
                 raw.decode("utf-8"), parse_constant=_reject_json_constant
             )
-        except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+        except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError) as exc:
             raise ProtocolError("server response is not valid JSON") from exc
         if not isinstance(parsed, dict):
             raise ProtocolError("server response must be a JSON object")
@@ -915,17 +926,17 @@ class DeviceClient:
             if isinstance(payload, dict):
                 detail = payload.get("error", payload.get("detail", payload.get("message")))
                 if isinstance(detail, str):
-                    message = detail[:512]
+                    message = _sanitize_server_text(detail, 512)
                 elif isinstance(detail, dict):
                     msg = detail.get("message")
                     if isinstance(msg, str):
-                        message = msg[:512]
+                        message = _sanitize_server_text(msg, 512)
                     c = detail.get("code")
                     if isinstance(c, str):
-                        code = c[:64]
+                        code = _sanitize_server_text(c, 64)
                 c = payload.get("code")
                 if isinstance(c, str):
-                    code = c[:64]
+                    code = _sanitize_server_text(c, 64)
         except Exception:
             message = ""
         raise ApiError(exc.code, message, code) from exc
